@@ -5,14 +5,21 @@ import argparse
 from fractions import Fraction
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 
+from sbs_devices import EYE_WIDTH, HEIGHT, VERSION, WINDOWS_SOURCES, ProbeError, discover_display_ports
 
-EYE_WIDTH = 1920
-HEIGHT = 1080
+
 MIX_FORMAT = "NV12"
+if sys.platform == "win32":
+    CONFIG_PATH = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "VideoCombiner" / "sbs.json"
+else:
+    CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "videocombiner" / "sbs.json"
+CONFIG_KEYS = {"left", "right", "left_source", "right_source", "fps", "format", "jpeg_decoder",
+               "sink", "connector", "connector_id"}
 
 
 def positive_int(value):
@@ -32,27 +39,86 @@ def frame_rate(value):
     return f"{rate.numerator}/{rate.denominator}"
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--left", metavar="DEVICE", help="left V4L2 camera path")
-    parser.add_argument("--right", metavar="DEVICE", help="right V4L2 camera path")
-    parser.add_argument("--fps", type=frame_rate, default="60", help="pipeline frame rate (default 60)")
-    parser.add_argument("--format", choices=("mjpeg", "yuy2"), default="mjpeg", help="camera format")
-    parser.add_argument("--jpeg-decoder", choices=("jpegdec", "mppjpegdec"), default="jpegdec")
-    parser.add_argument("--sink", choices=("preview", "kms", "fake"), default="preview")
-    parser.add_argument("--connector-id", type=positive_int, help="Rockchip DRM connector for --sink kms")
+def config_args(path):
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(settings, dict):
+        raise ValueError("expected a JSON object")
+    options = []
+    for key, value in settings.items():
+        if key not in CONFIG_KEYS:
+            raise ValueError(f"unknown setting {key!r}")
+        if not isinstance(value, str) and (key not in {"fps", "connector_id"} or type(value) is not int):
+            raise ValueError(f"invalid value for {key!r}")
+        if not str(value).strip():
+            raise ValueError(f"empty value for {key!r}")
+        options.append(f"--{key.replace('_', '-')}={value}")
+    return options
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, argument_default=argparse.SUPPRESS)
+    parser.add_argument("--version", action="version", version=f"VideoCombiner {VERSION}")
+    parser.add_argument("--config", nargs="?", const=CONFIG_PATH, type=Path,
+                        metavar="FILE", help="load settings saved by sbs_setup.py")
+    parser.add_argument("--left", metavar="DEVICE", help="left camera device path")
+    parser.add_argument("--right", metavar="DEVICE", help="right camera device path")
+    parser.add_argument("--left-source", choices=("v4l2src", *WINDOWS_SOURCES), help="left GStreamer camera source")
+    parser.add_argument("--right-source", choices=("v4l2src", *WINDOWS_SOURCES), help="right GStreamer camera source")
+    parser.add_argument("--fps", type=frame_rate, help="pipeline frame rate (default 60)")
+    parser.add_argument("--format", choices=("mjpeg", "yuy2"), help="camera format (default mjpeg)")
+    parser.add_argument("--jpeg-decoder", choices=("jpegdec", "mppjpegdec"), help="JPEG decoder (default jpegdec)")
+    parser.add_argument("--sink", choices=("preview", "kms", "fake"), help="video output (default preview)")
+    connector = parser.add_mutually_exclusive_group()
+    connector.add_argument("--connector", metavar="NAME", help="connected DisplayPort name, such as DP-1")
+    connector.add_argument("--connector-id", type=positive_int, help="Rockchip DRM connector ID for KMS")
     parser.add_argument("--frames", type=positive_int, help="stop after this many source buffers per eye")
     parser.add_argument("--verbose", action="store_true", help="show negotiated GStreamer caps")
-    args = parser.parse_args()
+    cli = vars(parser.parse_args(argv))
+
+    saved = {}
+    if "config" in cli:
+        try:
+            options = config_args(cli["config"])
+        except (OSError, ValueError) as error:
+            parser.error(f"could not load {cli['config']}: {error}. Run sbs_setup.py to save settings.")
+        saved = vars(parser.parse_args(options))
+        if cli.get("sink", "kms") != "kms" or "connector_id" in cli:
+            saved.pop("connector", None)
+        if cli.get("sink", "kms") != "kms" or "connector" in cli:
+            saved.pop("connector_id", None)
+    windows = sys.platform == "win32"
+    default_source = "mfvideosrc" if windows else "v4l2src"
+    defaults = {
+        "left": None, "right": None, "fps": "60/1", "format": "mjpeg", "jpeg_decoder": "jpegdec",
+        "sink": "preview", "connector": None, "connector_id": None, "frames": None, "verbose": False,
+        "left_source": default_source, "right_source": default_source,
+    }
+    args = argparse.Namespace(**{**defaults, **saved, **cli})
 
     if bool(args.left) != bool(args.right):
         parser.error("provide both --left and --right, or omit them for test patterns")
-    if args.left and os.path.realpath(args.left) == os.path.realpath(args.right):
-        parser.error("choose two different cameras")
-    if args.sink == "kms" and args.connector_id is None:
-        parser.error("--sink kms requires --connector-id from modetest -M rockchip -c")
-    if args.sink != "kms" and args.connector_id is not None:
-        parser.error("--connector-id requires --sink kms")
+    if args.left:
+        sources = WINDOWS_SOURCES if windows else ("v4l2src",)
+        if not {args.left_source, args.right_source}.issubset(sources):
+            parser.error("camera settings are for another operating system. Rerun sbs_setup.py on this computer.")
+        camera_key = str.casefold if windows else os.path.realpath
+        left, right = (camera_key(path) for path in (args.left, args.right))
+        if left == right:
+            parser.error("choose two different cameras")
+    if args.sink == "kms" and windows:
+        parser.error("use --sink preview on Windows. Direct KMS output runs on the Orange Pi.")
+    if args.sink == "kms" and not (args.connector or args.connector_id):
+        parser.error("--sink kms requires --connector or --connector-id from modetest -M rockchip -c")
+    if args.sink != "kms" and (args.connector or args.connector_id):
+        parser.error("--connector and --connector-id require --sink kms")
+    if args.connector:
+        try:
+            port = next((port for port in discover_display_ports() if port.name == args.connector), None)
+        except ProbeError as error:
+            parser.error(f"could not detect {args.connector}: {error}")
+        if not port or not port.sbs_refresh_rates:
+            parser.error(f"{args.connector} must be connected and advertise 3840x1080. Check Full SBS mode.")
+        args.connector_id = port.connector_id
     return args
 
 
@@ -72,15 +138,22 @@ def build_pipeline(args):
             "kmssink", "driver-name=rockchip", f"connector-id={args.connector_id}",
             "force-modesetting=true", "can-scale=false", "restore-crtc=true", "sync=true",
         ])
+    elif args.sink == "preview" and sys.platform == "win32":
+        pipeline.extend([
+            "d3d11videosink", "fullscreen-toggle-mode=property+alt-enter", "fullscreen=true",
+            "force-aspect-ratio=true", "sync=true",
+        ])
     elif args.sink == "preview":
         pipeline.extend(["autovideosink", "sync=true"])
     else:
         pipeline.extend(["fakesink", "sync=true"])
 
-    for index, device in enumerate((args.left, args.right)):
+    cameras = ((args.left, args.left_source), (args.right, args.right_source))
+    for index, (device, source) in enumerate(cameras):
         if device:
+            device_property = "device" if source == "v4l2src" else "device-path"
             pipeline.extend([
-                "v4l2src", "device=" + json.dumps(device, ensure_ascii=False), *buffer_limit, "!",
+                source, f"{device_property}=" + json.dumps(device, ensure_ascii=False), *buffer_limit, "!",
             ])
             if args.format == "mjpeg":
                 pipeline.extend([
